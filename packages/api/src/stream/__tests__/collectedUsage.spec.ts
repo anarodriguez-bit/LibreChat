@@ -8,6 +8,9 @@
 
 import type { UsageMetadata } from '../interfaces/IJobStore';
 
+/** Suppress winston Console transport output (survives jest.resetModules) */
+jest.spyOn(console, 'log').mockImplementation();
+
 describe('CollectedUsage - InMemoryJobStore', () => {
   beforeEach(() => {
     jest.resetModules();
@@ -146,7 +149,7 @@ describe('CollectedUsage - GenerationJobManager', () => {
       cleanupOnComplete: false,
     });
 
-    await GenerationJobManager.initialize();
+    GenerationJobManager.initialize();
 
     const streamId = `manager-test-${Date.now()}`;
     await GenerationJobManager.createJob(streamId, 'user-1');
@@ -179,7 +182,7 @@ describe('CollectedUsage - GenerationJobManager', () => {
       cleanupOnComplete: false,
     });
 
-    await GenerationJobManager.initialize();
+    GenerationJobManager.initialize();
 
     const streamId = `no-usage-test-${Date.now()}`;
     await GenerationJobManager.createJob(streamId, 'user-1');
@@ -202,7 +205,7 @@ describe('CollectedUsage - GenerationJobManager', () => {
       isRedis: false,
     });
 
-    await GenerationJobManager.initialize();
+    GenerationJobManager.initialize();
 
     const collectedUsage: UsageMetadata[] = [
       { input_tokens: 100, output_tokens: 50, model: 'gpt-4' },
@@ -235,7 +238,7 @@ describe('AbortJob - Text and CollectedUsage', () => {
       cleanupOnComplete: false,
     });
 
-    await GenerationJobManager.initialize();
+    GenerationJobManager.initialize();
 
     const streamId = `text-extract-${Date.now()}`;
     await GenerationJobManager.createJob(streamId, 'user-1');
@@ -267,7 +270,7 @@ describe('AbortJob - Text and CollectedUsage', () => {
       cleanupOnComplete: false,
     });
 
-    await GenerationJobManager.initialize();
+    GenerationJobManager.initialize();
 
     const streamId = `empty-text-${Date.now()}`;
     await GenerationJobManager.createJob(streamId, 'user-1');
@@ -275,6 +278,188 @@ describe('AbortJob - Text and CollectedUsage', () => {
     const abortResult = await GenerationJobManager.abortJob(streamId);
 
     expect(abortResult.text).toBe('');
+
+    await GenerationJobManager.destroy();
+  });
+
+  it('should treat OAuth-only content as an early abort', async () => {
+    const { GenerationJobManager } = await import('../GenerationJobManager');
+    const { InMemoryJobStore } = await import('../implementations/InMemoryJobStore');
+    const { InMemoryEventTransport } = await import('../implementations/InMemoryEventTransport');
+
+    GenerationJobManager.configure({
+      jobStore: new InMemoryJobStore(),
+      eventTransport: new InMemoryEventTransport(),
+      isRedis: false,
+      cleanupOnComplete: false,
+    });
+
+    GenerationJobManager.initialize();
+
+    const streamId = `oauth-abort-${Date.now()}`;
+    await GenerationJobManager.createJob(streamId, 'user-1');
+
+    GenerationJobManager.setContentParts(streamId, [
+      {
+        type: 'tool_call',
+        tool_call: {
+          type: 'tool_call',
+          id: 'oauth-call-1',
+          name: 'oauth_mcp_Google-Workspace',
+          args: '',
+          auth: 'https://auth.example.com/oauth',
+        },
+      },
+    ] as never);
+
+    const abortResult = await GenerationJobManager.abortJob(streamId);
+
+    expect(abortResult.success).toBe(true);
+    expect(abortResult.content).toEqual([]);
+    expect(abortResult.text).toBe('');
+    expect(abortResult.finalEvent).toEqual(
+      expect.objectContaining({
+        earlyAbort: true,
+        responseMessage: null,
+      }),
+    );
+
+    await GenerationJobManager.destroy();
+  });
+
+  it('should keep post-created OAuth-only aborts tied to the created turn', async () => {
+    const { GenerationJobManager } = await import('../GenerationJobManager');
+    const { InMemoryJobStore } = await import('../implementations/InMemoryJobStore');
+    const { InMemoryEventTransport } = await import('../implementations/InMemoryEventTransport');
+
+    GenerationJobManager.configure({
+      jobStore: new InMemoryJobStore(),
+      eventTransport: new InMemoryEventTransport(),
+      isRedis: false,
+      cleanupOnComplete: false,
+    });
+
+    GenerationJobManager.initialize();
+
+    const streamId = `created-oauth-abort-${Date.now()}`;
+    await GenerationJobManager.createJob(streamId, 'user-1');
+    await GenerationJobManager.updateMetadata(streamId, {
+      responseMessageId: 'response-message-1',
+      endpoint: 'agents',
+      iconURL: 'https://example.com/spec-icon.png',
+      model: 'gpt-4.1',
+      userMessage: {
+        messageId: 'user-message-1',
+        parentMessageId: 'parent-message-1',
+        conversationId: streamId,
+        text: 'Use Google Workspace',
+      },
+    });
+    await GenerationJobManager.emitChunk(streamId, {
+      created: true,
+      streamId,
+      message: {
+        messageId: 'user-message-1',
+        parentMessageId: 'parent-message-1',
+        conversationId: streamId,
+        text: 'Use Google Workspace',
+        sender: 'User',
+        isCreatedByUser: true,
+      },
+    });
+
+    GenerationJobManager.setContentParts(streamId, [
+      {
+        type: 'tool_call',
+        tool_call: {
+          type: 'tool_call',
+          id: 'oauth-call-1',
+          name: 'oauth_mcp_Google-Workspace',
+          args: '',
+          auth: 'https://auth.example.com/oauth',
+        },
+      },
+    ] as never);
+
+    const abortResult = await GenerationJobManager.abortJob(streamId);
+
+    expect(abortResult.success).toBe(true);
+    expect(abortResult.content).toEqual([]);
+    expect(abortResult.text).toBe('');
+    expect(abortResult.finalEvent).toEqual(
+      expect.objectContaining({
+        earlyAbort: false,
+        conversation: { conversationId: streamId },
+        requestMessage: expect.objectContaining({
+          messageId: 'user-message-1',
+        }),
+        responseMessage: expect.objectContaining({
+          messageId: 'response-message-1',
+          content: [],
+          endpoint: 'agents',
+          iconURL: 'https://example.com/spec-icon.png',
+          model: 'gpt-4.1',
+        }),
+      }),
+    );
+
+    await GenerationJobManager.destroy();
+  });
+
+  it('should strip OAuth prompts but persist real abort content', async () => {
+    const { GenerationJobManager } = await import('../GenerationJobManager');
+    const { InMemoryJobStore } = await import('../implementations/InMemoryJobStore');
+    const { InMemoryEventTransport } = await import('../implementations/InMemoryEventTransport');
+
+    GenerationJobManager.configure({
+      jobStore: new InMemoryJobStore(),
+      eventTransport: new InMemoryEventTransport(),
+      isRedis: false,
+      cleanupOnComplete: false,
+    });
+
+    GenerationJobManager.initialize();
+
+    const streamId = `mixed-oauth-abort-${Date.now()}`;
+    await GenerationJobManager.createJob(streamId, 'user-1');
+    await GenerationJobManager.updateMetadata(streamId, {
+      responseMessageId: 'response-message-1',
+      userMessage: {
+        messageId: 'user-message-1',
+        parentMessageId: 'parent-message-1',
+        conversationId: streamId,
+        text: 'Use Google Workspace',
+      },
+    });
+
+    const textPart = { type: 'text', text: 'Partial response...' };
+    GenerationJobManager.setContentParts(streamId, [
+      {
+        type: 'tool_call',
+        tool_call: {
+          type: 'tool_call',
+          id: 'oauth-call-1',
+          name: 'oauth_mcp_Google-Workspace',
+          args: '',
+          auth: 'https://auth.example.com/oauth',
+        },
+      },
+      textPart,
+    ] as never);
+
+    const abortResult = await GenerationJobManager.abortJob(streamId);
+
+    expect(abortResult.success).toBe(true);
+    expect(abortResult.content).toEqual([textPart]);
+    expect(abortResult.text).toBe('Partial response...');
+    expect(abortResult.finalEvent).toEqual(
+      expect.objectContaining({
+        earlyAbort: false,
+        responseMessage: expect.objectContaining({
+          content: [textPart],
+        }),
+      }),
+    );
 
     await GenerationJobManager.destroy();
   });
@@ -291,7 +476,7 @@ describe('AbortJob - Text and CollectedUsage', () => {
       cleanupOnComplete: false,
     });
 
-    await GenerationJobManager.initialize();
+    GenerationJobManager.initialize();
 
     const streamId = `full-abort-${Date.now()}`;
     await GenerationJobManager.createJob(streamId, 'user-1');
@@ -328,7 +513,7 @@ describe('AbortJob - Text and CollectedUsage', () => {
       isRedis: false,
     });
 
-    await GenerationJobManager.initialize();
+    GenerationJobManager.initialize();
 
     const abortResult = await GenerationJobManager.abortJob('non-existent-job');
 
@@ -365,7 +550,7 @@ describe('Real-world Scenarios', () => {
       cleanupOnComplete: false,
     });
 
-    await GenerationJobManager.initialize();
+    GenerationJobManager.initialize();
 
     const streamId = `parallel-abort-${Date.now()}`;
     await GenerationJobManager.createJob(streamId, 'user-1');
@@ -419,7 +604,7 @@ describe('Real-world Scenarios', () => {
       cleanupOnComplete: false,
     });
 
-    await GenerationJobManager.initialize();
+    GenerationJobManager.initialize();
 
     const streamId = `cache-abort-${Date.now()}`;
     await GenerationJobManager.createJob(streamId, 'user-1');
@@ -459,7 +644,7 @@ describe('Real-world Scenarios', () => {
       cleanupOnComplete: false,
     });
 
-    await GenerationJobManager.initialize();
+    GenerationJobManager.initialize();
 
     const streamId = `sequential-abort-${Date.now()}`;
     await GenerationJobManager.createJob(streamId, 'user-1');
