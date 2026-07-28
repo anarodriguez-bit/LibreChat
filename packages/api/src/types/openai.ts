@@ -18,6 +18,8 @@ export interface OpenAIConfigOptions {
   vision?: boolean;
   directEndpoint?: boolean;
   reverseProxyUrl?: string | null;
+  baseURLIsUserProvided?: boolean;
+  allowedAddresses?: string[] | null;
   defaultQuery?: Record<string, string | undefined>;
   headers?: Record<string, string>;
   proxy?: string | null;
@@ -37,6 +39,7 @@ export type OAIClientOptions = Omit<OpenAIClientOptions, 'verbosity'> & {
   /** When false, the client strips image content for models without vision support. */
   vision?: boolean;
   promptCache?: boolean;
+  promptCacheTtl?: '5m' | '1h';
   _lc_stream_delay?: number;
   verbosity?: string | null;
 };
