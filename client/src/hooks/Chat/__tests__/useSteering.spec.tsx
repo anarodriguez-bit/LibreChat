@@ -92,6 +92,19 @@ function useQueue(convoId: string) {
   return useRecoilValue(store.queuedMessagesByConvoId(convoId));
 }
 
+/** Puts a message in the queue and then sends it, which is the only order the
+ *  rail can produce: Send now is offered for a message the queue is holding. */
+function sendFromQueue(
+  current: {
+    steering: ReturnType<typeof useSteering>;
+    setQueue: (items: QueuedMessage[]) => void;
+  },
+  item: QueuedMessage,
+) {
+  current.setQueue([item]);
+  current.steering.sendQueuedNow(item);
+}
+
 describe('useSteering', () => {
   beforeEach(() => {
     jest.clearAllMocks();
@@ -99,10 +112,10 @@ describe('useSteering', () => {
   });
 
   describe('effectiveAction', () => {
-    it('defaults to steer during an active agents run', () => {
+    it('defaults to queue during an active agents run', () => {
       const { result } = setup();
       expect(result.current.duringRunActive).toBe(true);
-      expect(result.current.effectiveAction).toBe('steer');
+      expect(result.current.effectiveAction).toBe('queue');
     });
 
     it('honors the queue preference while keeping the steer override available', () => {
@@ -116,7 +129,11 @@ describe('useSteering', () => {
     });
 
     it('degrades to queue without a real conversation id', () => {
-      const { result } = setup({ conversationId: Constants.NEW_CONVO as string });
+      // Seed 'steer' so the assertion exercises the `canSteer ?` degrade
+      // guard itself, not just the (now default) queue value falling through.
+      const { result } = setup({ conversationId: Constants.NEW_CONVO as string }, ({ set }) => {
+        set(store.duringRunDefaultAction, 'steer');
+      });
       expect(result.current.effectiveAction).toBe('queue');
     });
 
@@ -133,7 +150,11 @@ describe('useSteering', () => {
           ],
         } as unknown as TMessage,
       ];
-      const { result } = setup();
+      // Seed 'steer' so this proves the pausedOnApproval guard forces queue,
+      // not just that the default happens to already be queue.
+      const { result } = setup({}, ({ set }) => {
+        set(store.duringRunDefaultAction, 'steer');
+      });
       expect(result.current.pausedOnApproval).toBe(true);
       expect(result.current.effectiveAction).toBe('queue');
       expect(result.current.canSteer).toBe(false);
@@ -591,7 +612,9 @@ describe('useSteering', () => {
 
   describe('submitDuringRun', () => {
     it('routes to the steer POST with an optimistic sending chip', () => {
-      const { result } = setup();
+      const { result } = setup({}, ({ set }) => {
+        set(store.duringRunDefaultAction, 'steer');
+      });
       let consumed = false;
       act(() => {
         consumed = result.current.submitDuringRun('steer this');
@@ -618,7 +641,11 @@ describe('useSteering', () => {
     });
 
     it('ignores empty submissions', () => {
-      const { result } = setup();
+      // Seed 'steer' so the mockMutate assertion actually exercises the
+      // steer path's blank-text guard, not the (now default) queue path.
+      const { result } = setup({}, ({ set }) => {
+        set(store.duringRunDefaultAction, 'steer');
+      });
       let consumed = true;
       act(() => {
         consumed = result.current.submitDuringRun('   ');
@@ -805,19 +832,13 @@ describe('useSteering', () => {
       );
     });
 
-    it('retry resubmits a failed interrupt-steer AS an interrupt', () => {
-      const { result } = setup();
-      act(() => {
-        result.current.retrySteer('chip-1', 'retry me', undefined, undefined, { preempt: true });
-      });
-      expect(mockMutate).toHaveBeenCalledWith(
-        expect.objectContaining({ text: 'retry me', preempt: true }),
-        expect.anything(),
-      );
-    });
+    /* Retry lives in `useSteerRecovery` now, which owns the chip actions the
+       thread's pending block renders; its own spec covers the preempt carry. */
 
     it('an ordinary steer does not preempt by default', () => {
-      const { result } = setup();
+      const { result } = setup({}, ({ set }) => {
+        set(store.duringRunDefaultAction, 'steer');
+      });
       act(() => {
         result.current.submitDuringRun('just steer');
       });
@@ -829,6 +850,7 @@ describe('useSteering', () => {
 
     it('steerInterruptsByDefault makes the default Enter route preempt', () => {
       const { result } = setup({}, ({ set }) => {
+        set(store.duringRunDefaultAction, 'steer');
         set(store.steerInterruptsByDefault, true);
       });
       act(() => {
@@ -1821,7 +1843,14 @@ describe('useSteering', () => {
     };
     const queuedFiles = [{ file_id: 'file-1', filepath: '/uploads/file-1.png', type: 'image/png' }];
 
-    function setupWithFiles(params: HookParams = {}, generationCreatedAt: number | null = 41) {
+    /** Steering is gated on the active-generation epoch, so seed it by default
+     *  or every steer here is refused as pre-epoch. `null` seeds nothing, which
+     *  is the pre-epoch case itself; an initializer seeds the epoch and then
+     *  whatever else that test needs. */
+    function setupWithFiles(
+      params: HookParams = {},
+      initialize?: ((snapshot: MutableSnapshot) => void) | null,
+    ) {
       const setFiles = jest.fn();
       const files = new Map([['file-1', composerFile]]) as unknown as NonNullable<
         Parameters<typeof useSteering>[0]['files']
@@ -1830,11 +1859,14 @@ describe('useSteering', () => {
       const stopGenerating = jest.fn();
       const wrapper = ({ children }: { children: React.ReactNode }) => (
         <RecoilRoot
-          initializeState={({ set }) => {
-            if (generationCreatedAt != null) {
-              set(store.activeGenerationCreatedAtByConvoId(CONVO_ID), generationCreatedAt);
-            }
-          }}
+          initializeState={
+            initialize === null
+              ? undefined
+              : (snapshot) => {
+                  snapshot.set(store.activeGenerationCreatedAtByConvoId(CONVO_ID), 41);
+                  initialize?.(snapshot);
+                }
+          }
         >
           {children}
         </RecoilRoot>
@@ -1862,7 +1894,9 @@ describe('useSteering', () => {
     }
 
     it('steers with the composer attachments as one unit', () => {
-      const { result, setFiles } = setupWithFiles();
+      const { result, setFiles } = setupWithFiles({}, ({ set }) => {
+        set(store.duringRunDefaultAction, 'steer');
+      });
       let consumed = false;
       act(() => {
         consumed = result.current.steering.submitDuringRun('look at this image');
@@ -1882,7 +1916,12 @@ describe('useSteering', () => {
     });
 
     it('holds during-run submits while uploads are in flight', () => {
-      const { result } = setupWithFiles({ filesLoading: true });
+      // Seed 'steer' so this covers steerFromComposer's own filesLoading
+      // guard; the queue-path guard is covered separately (queueFromComposer
+      // is exercised directly with filesLoading in the composer-draft tests).
+      const { result } = setupWithFiles({ filesLoading: true }, ({ set }) => {
+        set(store.duringRunDefaultAction, 'steer');
+      });
       let consumed = true;
       act(() => {
         consumed = result.current.steering.submitDuringRun('too early');
@@ -1905,10 +1944,26 @@ describe('useSteering', () => {
       expect(setFiles).not.toHaveBeenCalled();
     });
 
+    /* The drain can take the head between the click dispatching and the row
+       unmounting. Falling back to the captured item sent the same words twice. */
+    it('refuses to send a message the queue no longer holds', () => {
+      const { result, sendNow } = setupWithFiles({ isSubmitting: false });
+      act(() => {
+        result.current.steering.sendQueuedNow({
+          id: 'already-drained',
+          text: 'sent moments ago',
+          createdAt: Date.now(),
+        });
+      });
+      expect(sendNow).not.toHaveBeenCalled();
+      expect(mockMutate).not.toHaveBeenCalled();
+      expect(result.current.queue).toEqual([]);
+    });
+
     it('steers a queued media item with its own files during a live run', () => {
       const { result, sendNow } = setupWithFiles();
       act(() => {
-        result.current.steering.sendQueuedNow({
+        sendFromQueue(result.current, {
           id: 'q-media',
           text: 'media message',
           createdAt: Date.now(),
@@ -1931,7 +1986,7 @@ describe('useSteering', () => {
     it('sends a media item as a normal turn with its own files when idle', () => {
       const { result, sendNow } = setupWithFiles({ isSubmitting: false });
       act(() => {
-        result.current.steering.sendQueuedNow({
+        sendFromQueue(result.current, {
           id: 'q-media',
           text: 'media message',
           createdAt: Date.now(),
@@ -1984,7 +2039,9 @@ describe('useSteering', () => {
     });
 
     it('does not mark usage on the steer path (the 202 already marked)', () => {
-      const { result } = setupWithFiles();
+      const { result } = setupWithFiles({}, ({ set }) => {
+        set(store.duringRunDefaultAction, 'steer');
+      });
       act(() => {
         result.current.steering.submitDuringRun('steer with media');
       });
@@ -2049,6 +2106,7 @@ describe('useSteering', () => {
             ...params,
           }),
           queue: useQueue(CONVO_ID),
+          setQueue: useSetRecoilState(store.queuedMessagesByConvoId(CONVO_ID)),
           chips: useRecoilValue(store.pendingSteersByConvoId(CONVO_ID)),
           pendingQuotes: useRecoilValue(store.pendingQuotesByConvoId(CONVO_ID)),
           pendingSkills: useRecoilValue(store.pendingManualSkillsByConvoId(CONVO_ID)),
@@ -2122,7 +2180,7 @@ describe('useSteering', () => {
     it('sendQueuedNow passes the carried context to sendNow when idle', () => {
       const { result, sendNow } = setupWithContext({ isSubmitting: false });
       act(() => {
-        result.current.steering.sendQueuedNow({
+        sendFromQueue(result.current, {
           id: 'q-ctx',
           text: 'context send',
           createdAt: Date.now(),
@@ -2158,7 +2216,7 @@ describe('useSteering', () => {
       });
       const { result } = setupWithContext();
       act(() => {
-        result.current.steering.sendQueuedNow({
+        sendFromQueue(result.current, {
           id: 'q-degraded',
           text: 'carried context',
           createdAt: Date.now(),
