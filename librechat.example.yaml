@@ -243,6 +243,16 @@ actions:
 
 # Definition of custom endpoints
 endpoints:
+version: "1.1"
+
+  custom:
+    - name: "Cloudflare Proxy"
+      apiKey: "AMRR0406050419"
+      baseURL: "https://ai-worker-proxy.anarodriguez4502.workers.dev/v1"
+      models:
+        default:
+          - "default"
+        fetch: false
   # assistants:
   #   disableBuilder: false # Disable Assistants Builder Interface by setting to `true`
   #   pollIntervalMs: 3000  # Polling interval for checking assistant updates
